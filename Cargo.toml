@@ -1,0 +1,31 @@
+[package]
+name = "stenogram"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Command-line access to your own Telegram account for Claude Code, with your approval for every message"
+repository = "https://github.com/kulakowka/stenogram"
+license = "MIT"
+publish = false
+
+[features]
+default = ["tdlib"]
+# Links the real TDLib (see scripts/build-tdlib.sh). Without it everything
+# except the network runs, which is what the fast tests use.
+tdlib = []
+
+[dependencies]
+libc = "0.2"
+qrcodegen = "1.8"
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

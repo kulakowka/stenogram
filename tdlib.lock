@@ -1,0 +1,7 @@
+# Pinned native dependencies. git verifies every object against these commit ids.
+# Changing this file (or scripts/build-tdlib.sh) invalidates the CI cache.
+TDLIB_VERSION=1.8.73
+TDLIB_COMMIT=61f2c63ee8aa0020f00d1d937b3eefb47a466767
+OPENSSL_VERSION=3.5.10
+OPENSSL_COMMIT=938b2b47eb2a7c2d12fd0f23aa14b560249883ca
+MACOSX_DEPLOYMENT_TARGET=13.0
