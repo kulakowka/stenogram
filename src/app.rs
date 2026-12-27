@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::approval::{Approver, Lang, Question, WINDOW_MAX_CHARS, WINDOW_MAX_LINES};
+use crate::approval::{Approver, Lang, Question, WINDOW_MAX_CHARS, fits_in_window};
 use crate::cli::{Args, Command, HELP};
 use crate::error::{Error, Kind, Result};
 use crate::td::{Client, Transport, kind};
@@ -622,12 +622,10 @@ fn check_text(text: &str, confirm: Confirm) -> Result<()> {
     if text.encode_utf16().count() > MAX_MESSAGE {
         return Err(Error::usage("the message is longer than Telegram allows (4096)"));
     }
-    if confirm == Confirm::Window
-        && (text.chars().count() > WINDOW_MAX_CHARS || text.lines().count() > WINDOW_MAX_LINES)
-    {
+    if confirm == Confirm::Window && !fits_in_window(text) {
         return Err(Error::usage(format!(
-            "the message does not fit in the approval window ({WINDOW_MAX_CHARS} characters, \
-             {WINDOW_MAX_LINES} lines). Send it in parts"
+            "the message does not fit in the approval window (about {WINDOW_MAX_CHARS} characters, \
+             fewer with many line breaks). Send it in parts"
         )));
     }
     Ok(())

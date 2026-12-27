@@ -672,7 +672,8 @@ fn without_a_yes_nothing_is_sent() {
 fn messages_that_are_refused_before_anyone_is_asked() {
     let mut world = World::ready();
     let long = "a".repeat(1501);
-    let many_lines = "a\n".repeat(26);
+    let many_lines = "a\n".repeat(33);
+    let mixed = "a\n".repeat(20) + &"a".repeat(700);
     for (args, kind) in [
         (["send", "Команда", "hi"], Kind::Denied), // open for reading only
         (["send", "мам", "hi"], Kind::Denied),     // part of a name
@@ -680,6 +681,7 @@ fn messages_that_are_refused_before_anyone_is_asked() {
         (["send", "Мама", "a\u{202e}b"], Kind::Usage),
         (["send", "Мама", &long], Kind::Usage),
         (["send", "Мама", &many_lines], Kind::Usage),
+        (["send", "Мама", &mixed], Kind::Usage),
     ] {
         assert_eq!(kind_of(world.run(&args)), kind, "{args:?}");
     }

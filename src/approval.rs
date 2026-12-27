@@ -3,9 +3,16 @@
 use crate::error::Result;
 use crate::text::{line, visible};
 
-/// Longest text that fits in the system window without being cut off.
+/// Longest text that the system window shows in full on a small screen (1024 by 768).
+/// Measured on macOS 15, where a row takes about 60 letters and 36 rows would still fit.
 pub const WINDOW_MAX_CHARS: usize = 1500;
-pub const WINDOW_MAX_LINES: usize = 25;
+const WINDOW_MAX_ROWS: usize = 32;
+const ROW_CHARS: usize = 50;
+
+pub fn fits_in_window(text: &str) -> bool {
+    let rows: usize = text.lines().map(|l| l.chars().count().div_ceil(ROW_CHARS).max(1)).sum();
+    text.chars().count() <= WINDOW_MAX_CHARS && rows <= WINDOW_MAX_ROWS
+}
 
 /// A yes-or-no question. The answer that changes nothing is always the default.
 #[derive(Debug, Clone, PartialEq, Eq)]
