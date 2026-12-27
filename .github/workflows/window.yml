@@ -12,7 +12,7 @@ jobs:
           for m in short lines long; do
             target/debug/examples/window $m & sleep 4; screencapture -x shots/$m.png || true; wait
           done
-          ls -la shots
+          ls shots
       - run: |
           cp target/debug/examples/window ./w
           ./w keychain-save; ./w keychain-load
@@ -24,6 +24,5 @@ jobs:
           echo "--- same program, other code hash (an update)"
           touch src/lib.rs; codesign --force --sign - --options runtime --identifier stenogram -o runtime ./w
           (./w keychain-load & sleep 5; screencapture -x shots/keychain.png; kill %1) || true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with: { name: shots, path: shots }
+      - if: always()
+        run: swiftc ocr.swift -o ocr && ./ocr shots/*.png
