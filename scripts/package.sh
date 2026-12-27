@@ -5,7 +5,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-# shellcheck source=../tdlib.lock
+# shellcheck source=tdlib.lock
 source tdlib.lock
 export MACOSX_DEPLOYMENT_TARGET
 tdlib="${TDLIB_DIR:-$root/vendor/tdlib}"
