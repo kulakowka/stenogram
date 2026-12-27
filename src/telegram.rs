@@ -7,7 +7,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Kind, Result};
-use crate::signals::Deferred;
 use crate::td::{Client, kind};
 use crate::vault::Vault;
 
@@ -44,7 +43,7 @@ pub struct Telegram {
 }
 
 impl Telegram {
-    /// Opens the local database. Returns the login state that follows.
+    /// Opens the saved session. Returns the login state that follows.
     pub fn open(mut client: Client, vault: &Vault, directory: &Path) -> Result<(Self, Value)> {
         let state = start(&mut client, vault, directory)?;
         Ok((Self { client, names: HashMap::new() }, state))
@@ -55,17 +54,18 @@ impl Telegram {
         Ok(full_name(&me))
     }
 
-    pub fn chat(&mut self, id: i64) -> Result<Chat> {
-        let request = json!({"@type": "getChat", "chat_id": id});
-        let chat = match self.client.call(request.clone()) {
-            // The database does not know the chat yet; the server's chat list does.
-            Err(e) if matches!(e.code, Some(400 | 404)) => {
-                self.load_chats()?;
-                self.client.call(request)?
-            }
-            other => other?,
-        };
-        self.read_chat(&chat)
+    /// The chat as it is on the server now. TDLib starts without knowing any chat, so it
+    /// comes from the chat list or, for a public chat that is not there, by `username`.
+    pub fn chat(&mut self, id: i64, username: Option<&str>) -> Result<Chat> {
+        self.load_chats(Some(id))?;
+        match self.client.call(json!({"@type": "getChat", "chat_id": id})) {
+            Ok(chat) => self.read_chat(&chat),
+            Err(e) => match username.map(|name| self.public_chat(name)) {
+                // A username can pass to somebody else; the id cannot.
+                Some(Ok(chat)) if chat.id == id => Ok(chat),
+                _ => Err(e),
+            },
+        }
     }
 
     pub fn public_chat(&mut self, username: &str) -> Result<Chat> {
@@ -74,7 +74,7 @@ impl Telegram {
     }
 
     pub fn all_chats(&mut self) -> Result<Vec<Chat>> {
-        self.load_chats()?;
+        self.load_chats(None)?;
         let mut ids = Vec::new();
         for list in ["chatListMain", "chatListArchive"] {
             let chats = self.client.call(json!({
@@ -94,9 +94,14 @@ impl Telegram {
             .collect()
     }
 
-    fn load_chats(&mut self) -> Result<()> {
+    /// Loads the chat list from the server, page by page, until it holds the `wanted`
+    /// chat, or to the end.
+    fn load_chats(&mut self, wanted: Option<i64>) -> Result<()> {
         for list in ["chatListMain", "chatListArchive"] {
             for _ in 0..MAX_CHATS / 100 {
+                if wanted.is_some_and(|id| self.is_listed(id)) {
+                    return Ok(());
+                }
                 let request =
                     json!({"@type": "loadChats", "chat_list": {"@type": list}, "limit": 100});
                 match self.client.call(request) {
@@ -107,6 +112,14 @@ impl Telegram {
             }
         }
         Ok(())
+    }
+
+    /// Whether the chat has come with the list. One that TDLib knows only from a new
+    /// message has no position yet, and no reliable unread count.
+    fn is_listed(&mut self, id: i64) -> bool {
+        self.client
+            .call(json!({"@type": "getChat", "chat_id": id}))
+            .is_ok_and(|chat| chat["positions"].as_array().is_some_and(|p| !p.is_empty()))
     }
 
     /// The last `count` messages older than `before`, oldest first.
@@ -168,55 +181,11 @@ impl Telegram {
         self.read_message(&message)
     }
 
-    /// Asks the server for the newest message, which makes TDLib catch up with the chat.
-    /// Groups and channels are not part of what it synchronises at the start.
-    fn synchronize(&mut self, chat: i64) -> Result<()> {
-        self.client
-            .call(json!({
-                "@type": "searchChatMessages", "chat_id": chat, "query": "",
-                "from_message_id": 0, "offset": 0, "limit": 1,
-            }))
-            .map(|_| ())
-    }
-
-    /// The chat as it is on the server now.
-    pub fn current_chat(&mut self, id: i64) -> Result<Chat> {
-        self.chat(id)?;
-        self.synchronize(id)?;
-        self.chat(id)
-    }
-
-    /// Deletes messages that never reached the server. TDLib would send them by itself
-    /// later, long after the person approved them.
-    pub fn withdraw_unsent(&mut self, chat: i64) {
-        let unsent = self.client.call(json!({
-            "@type": "getChatHistory", "chat_id": chat, "from_message_id": 0,
-            "offset": 0, "limit": 20, "only_local": true,
-        }));
-        let ids: Vec<Value> = unsent
-            .iter()
-            .flat_map(|page| page["messages"].as_array().into_iter().flatten())
-            .filter(|m| !m["sending_state"].is_null())
-            .map(|m| m["id"].clone())
-            .collect();
-        if !ids.is_empty() {
-            let _ = self.client.call(json!({
-                "@type": "deleteMessages", "chat_id": chat, "message_ids": ids, "revoke": true,
-            }));
-        }
-    }
-
     /// Sends a text and waits until the server has accepted it. Returns its id.
+    ///
+    /// Without a message database TDLib keeps no queue on disk, so a message that is not
+    /// delivered by the time the program ends is gone, and cannot go out at a later start.
     pub fn send(&mut self, chat: i64, text: &str, reply_to: Option<i64>) -> Result<i64> {
-        let _deferred = Deferred::start();
-        let result = self.try_send(chat, text, reply_to);
-        if result.is_err() {
-            self.withdraw_unsent(chat);
-        }
-        result
-    }
-
-    fn try_send(&mut self, chat: i64, text: &str, reply_to: Option<i64>) -> Result<i64> {
         let mut request = json!({
             "@type": "sendMessage", "chat_id": chat,
             "input_message_content": {
@@ -230,8 +199,8 @@ impl Telegram {
         let unknown = || {
             Error::new(
                 Kind::DeliveryUnknown,
-                "Telegram did not confirm the message, so it was withdrawn. It may still have \
-                 arrived: check the chat before sending it again",
+                "Telegram did not confirm the message. It may still have arrived: check the chat \
+                 before sending it again",
             )
         };
         let message = self.client.call(request).map_err(|e| match e.code {
@@ -312,27 +281,27 @@ fn start(client: &mut Client, vault: &Vault, directory: &Path) -> Result<Value> 
             .to_str()
             .ok_or_else(|| Error::failed("the data folder's path is not valid UTF-8"))?;
         client
-                .call(json!({
-                    "@type": "setTdlibParameters",
-                    "database_directory": directory,
-                    "database_encryption_key": vault.database_key,
-                    "use_file_database": true,
-                    "use_chat_info_database": true,
-                    "use_message_database": true,
-                    "use_secret_chats": false,
-                    "api_id": vault.api_id,
-                    "api_hash": vault.api_hash,
-                    "system_language_code": "en",
-                    "device_model": "Stenogram CLI",
-                    "system_version": system_version(),
-                    "application_version": env!("CARGO_PKG_VERSION"),
-                }))
-                .map_err(|e| match e.code {
-                    Some(401) => Error::failed(
-                        "the local database was made with another key. Delete the data folder and log in again",
-                    ),
-                    _ => e,
-                })?;
+            .call(json!({
+                "@type": "setTdlibParameters",
+                "database_directory": directory,
+                "database_encryption_key": vault.database_key,
+                // Only the login session stays on disk: no messages, chats or names.
+                "use_file_database": false,
+                "use_chat_info_database": false,
+                "use_message_database": false,
+                "use_secret_chats": false,
+                "api_id": vault.api_id,
+                "api_hash": vault.api_hash,
+                "system_language_code": "en",
+                "device_model": "Stenogram CLI",
+                "system_version": system_version(),
+                "application_version": env!("CARGO_PKG_VERSION"),
+            }))
+            .map_err(|e| match e.code {
+                // The saved session was made with another key, so nobody can use it.
+                Some(401) => Error::not_logged_in(),
+                _ => e,
+            })?;
         while kind(&state) == "authorizationStateWaitTdlibParameters" {
             state = client
                 .next_auth_state(STATE_TIMEOUT)

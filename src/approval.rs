@@ -136,8 +136,8 @@ impl Lang {
         Question {
             title: self.pick("Log out of Telegram in Stenogram?", "Выйти из Telegram в Stenogram?").into(),
             details: self.pick(
-                "The local database, the keys and the list of allowed chats will be deleted from this computer. Your messages in Telegram stay.",
-                "С этого компьютера удалятся локальная база, ключи и список разрешённых чатов. Сообщения в Telegram останутся.",
+                "The saved login, the keys and the list of allowed chats will be deleted from this computer. Your messages in Telegram stay.",
+                "С этого компьютера удалятся сохранённый вход, ключи и список разрешённых чатов. Сообщения в Telegram останутся.",
             ).into(),
             yes: self.pick("Log out", "Выйти"),
             no: self.cancel(),

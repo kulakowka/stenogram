@@ -74,10 +74,10 @@ Then ask Claude: "What did Alice write today?" `stenogram help` lists all comman
 ## How it protects your account
 
 - **Closed by default.** Claude sees no messages and no chat names until you open a chat. Opening one takes a click in a macOS window.
-- **Secrets stay in the Keychain:** `api_hash`, the key of the local database and the list of open chats. macOS asks for your password before another program can read them. They never appear in output or logs.
-- **The local database is encrypted** and lies in `~/Library/Application Support/Stenogram`.
+- **Secrets stay in the Keychain:** `api_hash`, the key of the saved login and the list of open chats. macOS asks for your password before another program can read them. They never appear in output or logs.
+- **No messages on your disk.** Every command takes them from Telegram's servers and keeps no copy: no messages, chat names or contacts. Only the login session stays, encrypted, in `~/Library/Application Support/Stenogram`, so that you do not have to scan a code every time. Nothing runs in the background.
 - **Other people's text is marked as data,** and its control characters are made visible, so a message cannot fake another one.
-- **An approved message goes out now or never.** If the connection breaks or the command is stopped, Stenogram withdraws it instead of leaving it in the queue.
+- **An approved message goes out now or never.** There is no queue: if the connection breaks or the command is stopped, the message cannot leave later by itself.
 - **Reading leaves chats unread,** and Stenogram does not show you as online, because you have not looked at the chat yourself.
 
 What it does not protect against: malware that already runs as your user, and anything Claude does with text it has already read.

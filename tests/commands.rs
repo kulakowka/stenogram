@@ -25,7 +25,6 @@ const HASH: &str = "0123456789abcdef0123456789abcdef";
 enum Delivery {
     Accept,
     Refuse,
-    Silence,
 }
 
 struct Server {
@@ -37,8 +36,10 @@ struct Server {
     revoked: bool,
     delivery: Delivery,
     messages: Vec<Value>,
-    /// Messages that arrive only when the chat is synchronised with the server.
-    missed: Vec<Value>,
+    /// Whether the chat list has come from the server since the program started.
+    listed: bool,
+    /// Chats that exist but are not in the list.
+    unlisted: Vec<i64>,
     closed_to_us: Option<i64>,
     stuck: bool,
 }
@@ -122,18 +123,28 @@ impl Server {
             "getMe" => {
                 json!({"@type": "user", "first_name": "Test", "last_name": "User", "phone_number": "000111"})
             }
+            "loadChats" if !self.listed => {
+                self.listed = true;
+                ok
+            }
             "loadChats" => error(404, "Not Found"),
             "getChats" if request["chat_list"]["@type"] == "chatListMain" => {
                 json!({"@type": "chats", "chat_ids": [MOM, TEAM, BANK]})
             }
             "getChats" => json!({"@type": "chats", "chat_ids": []}),
-            "getChat" if [MOM, TEAM, BANK].contains(&id) => {
+            "getChat"
+                if [MOM, TEAM, BANK].contains(&id)
+                    && self.listed
+                    && !self.unlisted.contains(&id) =>
+            {
                 let mut chat = chat(id);
+                chat["positions"] = json!([{"@type": "chatPosition", "order": "1"}]);
                 chat["last_message"] =
                     self.messages.iter().rfind(|m| m["chat_id"] == id).cloned().unwrap_or_default();
                 chat
             }
             "getChat" => error(400, "Chat not found"),
+            "searchPublicChat" if request["username"] == "bank" => chat(BANK),
             "searchPublicChat" => error(400, "USERNAME_NOT_OCCUPIED"),
             "getUser" => {
                 json!({"@type": "user", "first_name": format!("User{}", request["user_id"])})
@@ -152,9 +163,6 @@ impl Server {
             }
             "searchChatMessages" => {
                 let query = request["query"].as_str().unwrap();
-                if query.is_empty() {
-                    self.messages.append(&mut self.missed);
-                }
                 let found = self.page(request, |m| {
                     m["content"]["text"]["text"].as_str().unwrap().contains(query)
                 });
@@ -171,17 +179,11 @@ impl Server {
                 let mut done = sent.clone();
                 done["sending_state"] = Value::Null;
                 self.events.push_back(match self.delivery {
-                    Delivery::Silence => {
-                        self.messages.push(sent.clone());
-                        return sent;
-                    }
                     Delivery::Accept => {
                         done["id"] = json!(1000);
                         json!({"@type": "updateMessageSendSucceeded", "old_message_id": 900, "message": done})
                     }
                     Delivery::Refuse => {
-                        done["sending_state"] = json!({"@type": "messageSendingStateFailed"});
-                        self.messages.push(done.clone());
                         json!({
                         "@type": "updateMessageSendFailed", "old_message_id": 900, "message": done,
                         "error": {"@type": "error", "code": 400, "message": "CHAT_WRITE_FORBIDDEN"},
@@ -189,11 +191,6 @@ impl Server {
                     }
                 });
                 sent
-            }
-            "deleteMessages" => {
-                let ids = request["message_ids"].as_array().unwrap();
-                self.messages.retain(|m| m["chat_id"] != id || !ids.contains(&m["id"]));
-                ok
             }
             // The server cannot be reached to end the session.
             "logOut" if self.stuck => {
@@ -230,12 +227,6 @@ impl Transport for Wire {
     }
     fn receive(&mut self, _: Duration) -> Option<String> {
         let event = self.0.borrow_mut().events.pop_front();
-        if event.is_none() && self.0.borrow().delivery == Delivery::Silence {
-            // Claude Code runs out of patience.
-            // SAFETY: Stenogram has installed its handler, which only sets a flag.
-            unsafe { libc::raise(libc::SIGTERM) };
-            return None;
-        }
         Some(event.expect("waiting for something that never comes").to_string())
     }
 }
@@ -317,7 +308,8 @@ impl World {
                 requests: Vec::new(),
                 password: None,
                 bad_api_id: false,
-                missed: Vec::new(),
+                listed: false,
+                unlisted: Vec::new(),
                 closed_to_us: None,
                 stuck: false,
                 revoked: false,
@@ -364,6 +356,7 @@ impl World {
                 let mut fresh = server.borrow_mut();
                 fresh.state = "authorizationStateWaitTdlibParameters";
                 fresh.events.clear();
+                fresh.listed = false;
                 Ok(Box::new(Wire(server.clone())))
             },
             out: &mut out,
@@ -420,6 +413,9 @@ fn login_by_qr_code_and_password() {
     }
     assert!(!vault.to_string().contains("right"), "the password is not stored");
     assert_eq!(world.requested("close").len(), 1);
+    for storage in ["use_file_database", "use_chat_info_database", "use_message_database"] {
+        assert_eq!(world.requested("setTdlibParameters")[0][storage], false);
+    }
 }
 
 #[test]
@@ -516,7 +512,10 @@ fn opening_a_chat_takes_the_persons_approval() {
 
     world.person.says_yes.set(true);
     world.run(&["allow", "банк"]).unwrap();
-    assert_eq!(world.vault()["chats"][2], json!({"id": BANK, "title": "Банк", "send": false}));
+    assert_eq!(
+        world.vault()["chats"][2],
+        json!({"id": BANK, "title": "Банк", "send": false, "username": null})
+    );
 }
 
 #[test]
@@ -534,6 +533,21 @@ fn an_unclear_name_looks_the_same_from_outside_whatever_it_matches() {
     let asked = world.person.asked.borrow();
     assert!(asked[0].details.contains("Команда (group, id -1002)\nБанк (private, id 103)"));
     assert_eq!(world.vault()["chats"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_public_chat_outside_the_list_is_found_by_its_username() {
+    let mut world = World::ready();
+    world.server.borrow_mut().unlisted = vec![BANK, TEAM];
+    world.run(&["allow", "@bank"]).unwrap();
+    assert!(world.run(&["read", "Банк"]).unwrap().contains("Код для билеты"));
+    assert!(world.run(&["read", "Команда"]).is_err());
+
+    // The username now belongs to another chat.
+    let mut vault = world.vault();
+    vault["chats"][1]["username"] = json!("bank");
+    world.store.save(&vault.to_string()).unwrap();
+    assert!(world.run(&["read", "Команда"]).is_err());
 }
 
 #[test]
@@ -598,21 +612,13 @@ fn history_is_paged_and_in_order() {
 }
 
 #[test]
-fn messages_written_since_the_last_time_are_not_missed() {
-    let mut world = World::ready();
-    world.server.borrow_mut().missed = vec![message(TEAM, 9, 102, "Совещание в 10")];
-    assert!(world.run(&["read", "Команда"]).unwrap().contains("Совещание в 10"));
-    world.server.borrow_mut().missed = vec![message(MOM, 10, 101, "Ты где?")];
-    assert!(world.run(&["chats"]).unwrap().contains("Ты где?"));
-}
-
-#[test]
 fn a_chat_that_the_user_has_left_does_not_hide_the_others() {
     let mut world = World::ready();
     world.server.borrow_mut().closed_to_us = Some(TEAM);
     let value = world.json(&["search", "билеты", "--json"]);
     assert_eq!(value["messages"].as_array().unwrap().len(), 2);
     assert!(value["skipped"][0].as_str().unwrap().starts_with("Команда: "));
+    world.server.borrow_mut().unlisted = vec![TEAM];
     assert!(world.run(&["chats"]).unwrap().contains("# Skipped: Команда: "));
     assert!(world.run(&["read", "Команда"]).is_err());
 }
@@ -703,7 +709,7 @@ fn a_renamed_chat_shows_both_names() {
 }
 
 #[test]
-fn a_refused_message_is_an_error_and_leaves_no_copy() {
+fn a_refused_message_is_an_error() {
     let mut world = World::ready();
     world.server.borrow_mut().delivery = Delivery::Refuse;
     let error = world.run(&["send", "Мама", "hi"]).unwrap_err();
@@ -711,36 +717,6 @@ fn a_refused_message_is_an_error_and_leaves_no_copy() {
         (error.kind, error.message.as_str()),
         (Kind::Failed, "Telegram: CHAT_WRITE_FORBIDDEN")
     );
-    assert_eq!(world.requested("deleteMessages").len(), 1);
-}
-
-#[test]
-fn an_interrupted_message_is_withdrawn() {
-    // The signal belongs to the whole process, so this runs in one of its own.
-    const ALONE: &str = "STENOGRAM_TEST_ALONE";
-    if std::env::var_os(ALONE).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "an_interrupted_message_is_withdrawn"])
-            .env(ALONE, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let mut world = World::ready();
-    world.server.borrow_mut().delivery = Delivery::Silence;
-    assert_eq!(kind_of(world.run(&["send", "Мама", "hi"])), Kind::DeliveryUnknown);
-    assert_eq!(world.requested("deleteMessages")[0]["message_ids"], json!([900]));
-}
-
-#[test]
-fn a_message_left_over_from_a_killed_run_is_withdrawn_at_the_next_start() {
-    let mut world = World::ready();
-    let mut left = message(MOM, 900, 1, "hi");
-    left["sending_state"] = json!({"@type": "messageSendingStatePending"});
-    world.server.borrow_mut().messages.push(left);
-    assert!(!world.run(&["read", "Мама"]).unwrap().contains("#900"));
-    assert_eq!(world.requested("deleteMessages")[0]["message_ids"], json!([900]));
 }
 
 #[test]

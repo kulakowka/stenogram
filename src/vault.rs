@@ -43,6 +43,9 @@ pub struct AllowedChat {
     /// against this one, so renaming a chat cannot redirect a message.
     pub title: String,
     pub send: bool,
+    /// For a public chat that was opened by its username, the way to find it again even
+    /// if it is not in the chat list.
+    pub username: Option<String>,
 }
 
 /// Deliberately has no `Debug`: it holds secrets.
@@ -76,7 +79,7 @@ impl Vault {
         let chats: Vec<Value> = self
             .chats
             .iter()
-            .map(|c| json!({"id": c.id, "title": c.title, "send": c.send}))
+            .map(|c| json!({"id": c.id, "title": c.title, "send": c.send, "username": c.username}))
             .collect();
         store.save(
             &json!({
@@ -114,6 +117,7 @@ impl Vault {
                         id: c["id"].as_i64()?,
                         title: c["title"].as_str()?.to_owned(),
                         send: c["send"].as_bool()?,
+                        username: c["username"].as_str().map(str::to_owned),
                     })
                 })
                 .collect::<Option<_>>()

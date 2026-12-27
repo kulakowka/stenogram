@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
-use crate::signals;
 
 /// Moves JSON to and from TDLib. The tests replace it with a fake.
 pub trait Transport {
@@ -20,8 +19,6 @@ pub trait Transport {
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
-/// How often a wait looks for signals.
-const TICK: Duration = Duration::from_millis(200);
 
 pub struct Client {
     transport: Box<dyn Transport>,
@@ -126,8 +123,8 @@ impl Client {
         true
     }
 
-    /// Waits until everything that happened while Stenogram was not running has arrived.
-    /// Before that, TDLib answers from its database, which may be out of date.
+    /// Waits for the connection, and for TDLib to catch up with what happened since the
+    /// last run. A session that was ended from another device shows up here.
     pub fn wait_online(&mut self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         while !self.online {
@@ -146,10 +143,7 @@ impl Client {
     fn receive(&mut self, deadline: Instant) -> Option<Value> {
         loop {
             let left = deadline.checked_duration_since(Instant::now())?;
-            if signals::take() {
-                return None;
-            }
-            if let Some(text) = self.transport.receive(left.min(TICK))
+            if let Some(text) = self.transport.receive(left)
                 && let Ok(event) = serde_json::from_str(&text)
             {
                 return Some(event);

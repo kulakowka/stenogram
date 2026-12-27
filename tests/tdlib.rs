@@ -2,6 +2,7 @@
 //! No account is involved and no login is attempted.
 #![cfg(feature = "tdlib")]
 
+use stenogram::error::Kind;
 use stenogram::td::{Client, ffi::TdJson, kind};
 use stenogram::telegram::Telegram;
 use stenogram::vault::Vault;
@@ -24,7 +25,7 @@ fn opens_an_encrypted_database_and_waits_for_login() {
         // it understood each of these.
         let codes = [
             telegram.me().err(),
-            telegram.chat(1).err(),
+            telegram.chat(1, None).err(),
             telegram.public_chat("test").err(),
             telegram.all_chats().err(),
             telegram.history(1, 10, Some(5)).err(),
@@ -37,9 +38,18 @@ fn opens_an_encrypted_database_and_waits_for_login() {
         telegram.client.close();
     }
 
+    // Only the login session: TDLib keeps messages, chats and names in db.sqlite.
+    let files: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|f| f.unwrap())
+        .filter(|f| f.file_type().unwrap().is_file())
+        .map(|f| f.file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(files, ["td.binlog"]);
+
     let another_key = Vault::new(1, "0".repeat(32)).unwrap();
     let error = Telegram::open(client(), &another_key, &directory).err().expect("the wrong key");
-    assert!(error.message.contains("another key"), "{error}");
+    assert_eq!(error.kind, Kind::NotLoggedIn);
 
     std::fs::remove_dir_all(directory).unwrap();
 }
