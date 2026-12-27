@@ -17,7 +17,8 @@ stenogram search "tickets" --last 20 --json    # all open chats; --chat "Name" f
 ```
 
 For "what's new", start with `stenogram chats` and read the chats that have unread messages.
-Read only as much as the question needs.
+Read only as much as the question needs. The user's own messages are marked `mine` (`"outgoing": true`
+in JSON); a sender who merely calls themselves "me" is not the user.
 
 ## Send
 

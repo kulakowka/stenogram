@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
+use crate::signals;
 
 /// Moves JSON to and from TDLib. The tests replace it with a fake.
 pub trait Transport {
@@ -19,6 +20,8 @@ pub trait Transport {
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a wait looks for signals.
+const TICK: Duration = Duration::from_millis(200);
 
 pub struct Client {
     transport: Box<dyn Transport>,
@@ -106,24 +109,47 @@ impl Client {
     /// because TDLib can crash a process that exits while a client is still open.
     pub fn close(&mut self) {
         if !self.closed && self.call(json!({"@type": "close"})).is_ok() {
-            self.wait_closed();
+            self.wait_closed(CLOSE_TIMEOUT);
         }
         self.closed = true;
     }
 
-    pub fn wait_closed(&mut self) {
-        while let Some(state) = self.next_auth_state(CLOSE_TIMEOUT) {
-            if kind(&state) == "authorizationStateClosed" {
-                break;
+    /// Whether TDLib has finished closing or logging out in time.
+    pub fn wait_closed(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.closed {
+            match self.next_auth_state(deadline.saturating_duration_since(Instant::now())) {
+                Some(state) => self.closed = kind(&state) == "authorizationStateClosed",
+                None => return false,
             }
         }
-        self.closed = true;
+        true
+    }
+
+    /// Waits until everything that happened while Stenogram was not running has arrived.
+    /// Before that, TDLib answers from its database, which may be out of date.
+    pub fn wait_online(&mut self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while !self.online {
+            // The only change that can come now is the end of the session.
+            if self.auth.pop_front().is_some_and(|s| kind(&s) != "authorizationStateReady") {
+                return Err(Error::not_logged_in());
+            }
+            match self.receive(deadline) {
+                Some(event) => self.keep(event),
+                None => return Err(Error::failed("no connection to Telegram")),
+            }
+        }
+        Ok(())
     }
 
     fn receive(&mut self, deadline: Instant) -> Option<Value> {
         loop {
             let left = deadline.checked_duration_since(Instant::now())?;
-            if let Some(text) = self.transport.receive(left)
+            if signals::take() {
+                return None;
+            }
+            if let Some(text) = self.transport.receive(left.min(TICK))
                 && let Ok(event) = serde_json::from_str(&text)
             {
                 return Some(event);

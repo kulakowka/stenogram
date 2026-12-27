@@ -128,11 +128,13 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Args> {
         Some("--version" | "-V") => return Ok(Args { command: Command::Version, json: false }),
         _ => {}
     }
-    let mut raw = Raw::read(args)?;
-    if raw.words.is_empty() {
-        return Err(Error::usage("no command. Try `stenogram help`"));
+    // The command comes first: `stenogram --json send …` would slip past a permission
+    // rule for `stenogram send *`.
+    let name = args.next().unwrap_or_default();
+    if name.starts_with('-') {
+        return Err(Error::usage("the command comes before its options. Try `stenogram help`"));
     }
-    let name = raw.words.remove(0);
+    let mut raw = Raw::read(args)?;
     let count = raw.words.len();
     let expect = |n: usize, usage: &str| {
         if count == n { Ok(()) } else { Err(Error::usage(format!("usage: stenogram {usage}"))) }
@@ -251,6 +253,8 @@ mod tests {
             &["login", "--json"],
             &["confirm", "never"],
             &["--json"],
+            &["--json", "send", "Мама", "hi"],
+            &["--", "send", "Мама", "hi"],
             &["fly"],
             &["chats", "--json=yes"],
         ] {

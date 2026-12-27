@@ -204,10 +204,16 @@ impl VaultStore for Keychain {
             return Ok(None);
         }
         check(status)?;
+        if found.is_null() {
+            return Err(Error::failed("the Stenogram item in the Keychain is damaged"));
+        }
         let data = Cf(found);
         // SAFETY: kSecReturnData makes the result a CFData, alive while `data` is.
         let bytes = unsafe {
-            std::slice::from_raw_parts(CFDataGetBytePtr(data.0), CFDataGetLength(data.0) as usize)
+            match CFDataGetLength(data.0) as usize {
+                0 => &[], // the pointer may be null then
+                length => std::slice::from_raw_parts(CFDataGetBytePtr(data.0), length),
+            }
         };
         String::from_utf8(bytes.to_vec())
             .map(Some)

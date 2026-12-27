@@ -2,13 +2,13 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::approval::{Approver, Lang, Question, WINDOW_MAX_CHARS, WINDOW_MAX_LINES};
 use crate::cli::{Args, Command, HELP};
-use crate::error::{Error, Result};
+use crate::error::{Error, Kind, Result};
 use crate::td::{Client, Transport, kind};
 use crate::telegram::{Chat, Message, Telegram};
 use crate::term::Terminal;
@@ -17,6 +17,8 @@ use crate::time;
 use crate::vault::{AllowedChat, Confirm, Vault, VaultStore};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Telegram's own limit, in UTF-16 units.
 const MAX_MESSAGE: usize = 4096;
 
@@ -36,11 +38,7 @@ pub struct App<'a> {
 
 impl App<'_> {
     pub fn run(&mut self, args: Args) -> Result<()> {
-        self.dispatch(args).map_err(|e| match e.code {
-            // The session was ended from another device.
-            Some(401) => Error::not_logged_in(),
-            _ => e,
-        })
+        self.dispatch(args).map_err(|e| if session_ended(&e) { Error::not_logged_in() } else { e })
     }
 
     fn dispatch(&mut self, args: Args) -> Result<()> {
@@ -72,28 +70,41 @@ impl App<'_> {
                 "login shows a QR code and may ask for a password, so the person has to run it in their own terminal",
             ));
         }
-        let vault = match Vault::load(self.store)? {
-            Some(vault) => vault,
-            None => {
-                let vault = self.ask_for_keys()?;
-                // A database left from an earlier login has a key that is gone.
-                self.delete_data()?;
-                vault.save(self.store)?;
-                vault
+        match Vault::load(self.store) {
+            Ok(Some(vault)) => {
+                let (mut telegram, state) = self.open(&vault)?;
+                if kind(&state) == "authorizationStateReady" {
+                    match telegram.client.wait_online(ONLINE_TIMEOUT).and_then(|()| telegram.me()) {
+                        Ok(me) => {
+                            let text = format!("Already logged in as {}.", line(&me));
+                            return self.terminal.say(&text);
+                        }
+                        Err(e) if !session_ended(&e) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
             }
-        };
+            Ok(None) => {}
+            Err(e) if e.kind == Kind::Denied => return Err(e),
+            Err(_) => {} // damaged, and about to be replaced
+        }
+        // Nothing is kept from an earlier session: not its open chats, and not its keys,
+        // which another program could have planted.
+        let vault = self.ask_for_keys()?;
+        self.forget()?;
+        vault.save(self.store)?;
         let (mut telegram, state) = self.open(&vault)?;
         let result = self.login_steps(&mut telegram, state);
         telegram.client.close();
-        match result {
-            Err(e) if e.message.contains("API_ID") => {
-                self.forget()?;
-                Err(Error::failed(
+        result.map_err(|e| {
+            let _ = self.forget();
+            if e.message.contains("API_ID") {
+                return Error::failed(
                     "Telegram does not accept this api_id and api_hash. Check them at my.telegram.org and run login again",
-                ))
+                );
             }
-            other => other,
-        }
+            e
+        })
     }
 
     fn ask_for_keys(&mut self) -> Result<Vault> {
@@ -116,10 +127,12 @@ impl App<'_> {
     }
 
     fn login_steps(&mut self, telegram: &mut Telegram, mut state: Value) -> Result<()> {
+        // One limit for all the codes: Telegram sends a new one every half a minute.
+        let mut deadline = Instant::now() + LOGIN_TIMEOUT;
         loop {
             match kind(&state) {
                 "authorizationStateReady" => {
-                    let me = telegram.me()?;
+                    let me = telegram.me().unwrap_or_else(|_| "you".into());
                     return self.terminal.say(&format!(
                         "Logged in as {}.\nNo chat is open to Claude until you run: stenogram allow \"<chat>\"",
                         line(&me)
@@ -143,11 +156,7 @@ impl App<'_> {
                         telegram,
                         state["password_hint"].as_str().unwrap_or_default(),
                     )?;
-                }
-                // An earlier session is still being wiped.
-                "authorizationStateLoggingOut" | "authorizationStateClosing" => {}
-                "authorizationStateClosed" => {
-                    return Err(Error::failed("the old session has ended. Run login again"));
+                    deadline = Instant::now() + ONLINE_TIMEOUT;
                 }
                 other => {
                     return Err(Error::failed(format!(
@@ -155,9 +164,12 @@ impl App<'_> {
                     )));
                 }
             }
-            state = telegram.client.next_auth_state(LOGIN_TIMEOUT).ok_or_else(|| {
-                Error::failed("nobody confirmed the login in five minutes. Run login again")
-            })?;
+            state = telegram
+                .client
+                .next_auth_state(deadline.saturating_duration_since(Instant::now()))
+                .ok_or_else(|| {
+                    Error::failed("nobody confirmed the login in five minutes. Run login again")
+                })?;
         }
     }
 
@@ -185,12 +197,24 @@ impl App<'_> {
         self.approve(&question)?;
         if let Some(vault) = Vault::load(self.store)? {
             let (mut telegram, state) = self.open(&vault)?;
-            if kind(&state) == "authorizationStateReady" {
-                telegram.client.call(json!({"@type": "logOut"}))?;
-                telegram.client.wait_closed();
-            } else {
-                telegram.client.close();
+            let ended = match kind(&state) {
+                "authorizationStateReady" => {
+                    telegram.client.call(json!({"@type": "logOut"})).is_ok()
+                        && telegram.client.wait_closed(LOGOUT_TIMEOUT)
+                }
+                // An earlier logout that could not reach the server.
+                "authorizationStateLoggingOut" | "authorizationStateClosing" => {
+                    telegram.client.wait_closed(LOGOUT_TIMEOUT)
+                }
+                _ => true,
+            };
+            if !ended {
+                return Err(Error::failed(
+                    "Telegram did not confirm the logout, so nothing was deleted here. Try again with a \
+                     connection, or end the session on your phone: Telegram → Settings → Devices",
+                ));
             }
+            telegram.client.close();
         }
         self.forget()?;
         Ok(writeln!(self.out, "Logged out. Local data and keys are deleted.")?)
@@ -199,12 +223,18 @@ impl App<'_> {
     fn allow(&mut self, name: &str, send: bool) -> Result<()> {
         let mut vault = self.vault()?;
         let mut telegram = self.ready(&vault)?;
-        let found = find_chat(&mut telegram, name);
+        let found = find_chats(&mut telegram, name);
         telegram.client.close();
-        let chat = found?;
+        let mut found = found?;
+        if found.len() != 1 {
+            // The names go to the person's window and not to whoever ran the command.
+            let names: Vec<_> = found.iter().map(describe).collect();
+            let _ = self.approver.ask(&self.lang.unclear_name(name, &names))?;
+            return Err(not_approved());
+        }
+        let chat = found.remove(0);
 
-        let question =
-            self.lang.allow(&format!("{} ({}, id {})", chat.title, chat.kind, chat.id), send);
+        let question = self.lang.allow(&describe(&chat), send);
         self.approve(&question)?;
         vault.chats.retain(|c| c.id != chat.id);
         vault.chats.push(AllowedChat { id: chat.id, title: line(&chat.title), send });
@@ -281,10 +311,9 @@ impl App<'_> {
             return Err(nothing_allowed());
         }
         let mut telegram = self.ready(&vault)?;
-        let chats: Result<Vec<_>> =
-            vault.chats.iter().map(|c| Ok((c, telegram.chat(c.id)?))).collect();
+        let result = each_chat(vault.chats.iter(), |id| telegram.current_chat(id));
         telegram.client.close();
-        let mut chats = chats?;
+        let (mut chats, skipped) = result?;
         chats.sort_by_key(|(_, chat)| std::cmp::Reverse(chat.last.as_ref().map(|m| m.date)));
 
         if json {
@@ -298,9 +327,10 @@ impl App<'_> {
                     })
                 })
                 .collect();
-            return self.print(&json!({"notice": NOTICE, "chats": chats}));
+            return self.print(&json!({"notice": NOTICE, "chats": chats, "skipped": skipped}));
         }
         writeln!(self.out, "# {NOTICE}")?;
+        self.print_skipped(&skipped)?;
         for (allowed, chat) in chats {
             let rights = if allowed.send { "read, send" } else { "read" };
             writeln!(
@@ -320,7 +350,7 @@ impl App<'_> {
         let allowed = pick_allowed(&vault, name, true)?;
         let mut telegram = self.ready(&vault)?;
         let result = telegram
-            .chat(allowed.id)
+            .current_chat(allowed.id)
             .and_then(|chat| Ok((chat, telegram.history(allowed.id, last, before)?)));
         telegram.client.close();
         let (chat, messages) = result?;
@@ -351,19 +381,13 @@ impl App<'_> {
             None => vault.chats.iter().collect(),
         };
         let mut telegram = self.ready(&vault)?;
-        let mut found = Vec::new();
-        let mut result = Ok(());
-        for chat in chats {
-            match telegram.search(chat.id, query, last) {
-                Ok(messages) => found.extend(messages.into_iter().map(|m| (chat, m))),
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
-            }
-        }
+        let result = each_chat(chats.into_iter(), |id| telegram.search(id, query, last));
         telegram.client.close();
-        result?;
+        let (found, skipped) = result?;
+        let mut found: Vec<_> = found
+            .into_iter()
+            .flat_map(|(chat, messages)| messages.into_iter().map(move |m| (chat, m)))
+            .collect();
         found.sort_by_key(|(_, m)| (m.date, m.id));
         found.drain(..found.len().saturating_sub(last));
 
@@ -376,9 +400,12 @@ impl App<'_> {
                     value
                 })
                 .collect();
-            return self.print(&json!({"notice": NOTICE, "messages": messages}));
+            return self.print(&json!({
+                "notice": NOTICE, "messages": messages, "skipped": skipped,
+            }));
         }
         writeln!(self.out, "# {NOTICE}")?;
+        self.print_skipped(&skipped)?;
         for (chat, message) in &found {
             writeln!(self.out, "{} | {}", chat.title, message_line(message))?;
         }
@@ -435,13 +462,7 @@ impl App<'_> {
     // ---- shared ----
 
     fn approve(&self, question: &Question) -> Result<()> {
-        if self.approver.ask(question)? {
-            Ok(())
-        } else {
-            Err(Error::denied(
-                "the person did not approve this. Do not try again unless they ask for it",
-            ))
-        }
+        if self.approver.ask(question)? { Ok(()) } else { Err(not_approved()) }
     }
 
     fn vault(&self) -> Result<Vault> {
@@ -454,11 +475,14 @@ impl App<'_> {
 
     fn ready(&self, vault: &Vault) -> Result<Telegram> {
         let (mut telegram, state) = self.open(vault)?;
-        if kind(&state) == "authorizationStateReady" {
-            return Ok(telegram);
+        if kind(&state) != "authorizationStateReady" {
+            return Err(Error::not_logged_in());
         }
-        telegram.client.close();
-        Err(Error::not_logged_in())
+        for chat in &vault.chats {
+            telegram.withdraw_unsent(chat.id);
+        }
+        telegram.client.wait_online(ONLINE_TIMEOUT)?;
+        Ok(telegram)
     }
 
     fn delete_data(&self) -> Result<()> {
@@ -473,9 +497,53 @@ impl App<'_> {
         self.store.delete()
     }
 
+    fn print_skipped(&mut self, skipped: &[String]) -> Result<()> {
+        for chat in skipped {
+            writeln!(self.out, "# Skipped: {chat}")?;
+        }
+        Ok(())
+    }
+
     fn print(&mut self, value: &Value) -> Result<()> {
         Ok(writeln!(self.out, "{value:#}")?)
     }
+}
+
+type PerChat<'v, T> = (Vec<(&'v AllowedChat, T)>, Vec<String>);
+
+/// Runs `ask` for every chat. A chat that Telegram refuses, for example because the user
+/// has left it, does not spoil the others: it is reported by name.
+fn each_chat<'v, T>(
+    chats: impl Iterator<Item = &'v AllowedChat>,
+    mut ask: impl FnMut(i64) -> Result<T>,
+) -> Result<PerChat<'v, T>> {
+    let (mut done, mut skipped) = (Vec::new(), Vec::new());
+    for chat in chats {
+        match ask(chat.id) {
+            Ok(answer) => done.push((chat, answer)),
+            Err(e) if e.code.is_some() && !session_ended(&e) => {
+                skipped.push(format!("{}: {e}", chat.title));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if done.is_empty() && !skipped.is_empty() {
+        return Err(Error::failed(skipped.join("; ")));
+    }
+    Ok((done, skipped))
+}
+
+fn not_approved() -> Error {
+    Error::denied("the person did not approve this. Do not try again unless they ask for it")
+}
+
+/// The session was ended from another device, or never existed.
+fn session_ended(error: &Error) -> bool {
+    error.kind == Kind::NotLoggedIn || error.code == Some(401)
+}
+
+fn describe(chat: &Chat) -> String {
+    format!("{} ({}, id {})", line(&chat.title), chat.kind, chat.id)
 }
 
 fn nothing_allowed() -> Error {
@@ -515,13 +583,18 @@ fn pick_allowed<'v>(vault: &'v Vault, name: &str, partial: bool) -> Result<&'v A
     }
 }
 
-/// Finds any chat of the account. Never lists the candidates: they are not allowed yet.
-fn find_chat(telegram: &mut Telegram, name: &str) -> Result<Chat> {
+/// Finds chats of the account by id, @username, exact name or part of a name.
+fn find_chats(telegram: &mut Telegram, name: &str) -> Result<Vec<Chat>> {
+    let one = |chat: Result<Chat>| match chat {
+        Ok(chat) => Ok(vec![chat]),
+        Err(e) if matches!(e.code, Some(400 | 404)) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    };
     if let Ok(id) = name.trim().parse() {
-        return telegram.chat(id);
+        return one(telegram.chat(id));
     }
     if let Some(username) = name.trim().strip_prefix('@') {
-        return telegram.public_chat(username);
+        return one(telegram.public_chat(username));
     }
     let name = line(name).to_lowercase();
     if name.is_empty() {
@@ -533,13 +606,7 @@ fn find_chat(telegram: &mut Telegram, name: &str) -> Result<Chat> {
     } else {
         chats.retain(|c| line(&c.title).to_lowercase().contains(&name));
     }
-    match chats.len() {
-        1 => Ok(chats.remove(0)),
-        0 => Err(Error::failed("no such chat. `stenogram chats --all` lists every chat")),
-        n => Err(Error::usage(format!(
-            "{n} chats fit this name. Find the id with `stenogram chats --all` and allow it by id"
-        ))),
-    }
+    Ok(chats)
 }
 
 fn check_text(text: &str, confirm: Confirm) -> Result<()> {
@@ -569,6 +636,10 @@ fn check_text(text: &str, confirm: Confirm) -> Result<()> {
 /// `[2026-12-27 12:30 #42] Name: text`, with further lines of the text indented.
 fn message_line(message: &Message) -> String {
     let mut head = format!("[{} #{}", time::local(message.date), message.id);
+    if message.outgoing {
+        // Inside the brackets, where a chosen name cannot get.
+        head += " mine";
+    }
     if let Some(id) = message.reply_to {
         head += &format!(" reply to #{id}");
     }

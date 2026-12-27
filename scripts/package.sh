@@ -31,14 +31,20 @@ fi
 
 cp LICENSE README.md README.ru.md "$stage/"
 cp -R skills/stenogram "$stage/skills/"
-cp "$tdlib"/licenses/* "$stage/licenses/"
+cp "$tdlib"/licenses/* licenses/* "$stage/licenses/"
 cargo metadata --format-version 1 --locked --filter-platform "$(rustc --print host-tuple)" \
   | jq -r '.packages[] | select(.source != null) | [.name, .manifest_path] | @tsv' \
-  | while IFS=$'\t' read -r crate manifest; do
-      for file in "$(dirname "$manifest")"/LICENSE*; do
-        [ -f "$file" ] && cp "$file" "$stage/licenses/$crate-$(basename "$file")"
-      done
-    done
+  > dist/crates.tsv
+while IFS=$'\t' read -r crate manifest; do
+  for file in "$(dirname "$manifest")"/LICENSE*; do
+    if [ -f "$file" ]; then cp "$file" "$stage/licenses/$crate-$(basename "$file")"; fi
+  done
+  if ! ls "$stage/licenses/$crate-"* > /dev/null 2>&1; then
+    echo "error: no license text for $crate; add one to licenses/" >&2
+    exit 1
+  fi
+done < dist/crates.tsv
+rm dist/crates.tsv
 
 cd dist
 tar -czf "$name.tar.gz" "$name"

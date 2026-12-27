@@ -9,7 +9,7 @@ Stenogram is an independent project, not affiliated with Telegram or Anthropic.
 ```
 $ stenogram read "Alice" --last 2
 [2026-12-27 12:30 #41] Alice: Are you coming tonight?
-[2026-12-27 12:31 #42] me: Yes, at seven
+[2026-12-27 12:31 #42 mine] me: Yes, at seven
 $ stenogram send "Alice" "Running ten minutes late"
 ```
 
@@ -39,7 +39,7 @@ To update, run the same commands. macOS will then ask for your password once, be
 ## Set up
 
 1. Get your own `api_id` and `api_hash` at [my.telegram.org](https://my.telegram.org) → API development tools.
-2. Run `stenogram login` in a terminal. It asks for both, then shows a QR code. On your phone: Telegram → Settings → Devices → Link Desktop Device.
+2. Run `stenogram login` in a terminal. It asks for both, then shows a QR code. On your phone: Telegram → Settings → Devices → Link Desktop Device. A new login always starts with no open chats.
 3. Open the chats that Claude may use:
 
    ```bash
@@ -58,7 +58,7 @@ To update, run the same commands. macOS will then ask for your password once, be
          "Bash(stenogram read *)",
          "Bash(stenogram search *)"
        ],
-       "ask": ["Bash(stenogram send *)"]
+       "ask": ["Bash(stenogram send *)", "Bash(/usr/local/bin/stenogram send *)"]
      }
    }
    ```
@@ -77,6 +77,7 @@ Then ask Claude: "What did Alice write today?" `stenogram help` lists all comman
 - **Secrets stay in the Keychain:** `api_hash`, the key of the local database and the list of open chats. macOS asks for your password before another program can read them. They never appear in output or logs.
 - **The local database is encrypted** and lies in `~/Library/Application Support/Stenogram`.
 - **Other people's text is marked as data,** and its control characters are made visible, so a message cannot fake another one.
+- **An approved message goes out now or never.** If the connection breaks or the command is stopped, Stenogram withdraws it instead of leaving it in the queue.
 - **Reading leaves chats unread,** and Stenogram does not show you as online, because you have not looked at the chat yourself.
 
 What it does not protect against: malware that already runs as your user, and anything Claude does with text it has already read.

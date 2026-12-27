@@ -6,6 +6,7 @@ pub mod cli;
 pub mod error;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod signals;
 pub mod td;
 pub mod telegram;
 pub mod term;

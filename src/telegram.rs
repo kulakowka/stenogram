@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Kind, Result};
+use crate::signals::Deferred;
 use crate::td::{Client, kind};
 use crate::vault::Vault;
 
@@ -167,8 +168,55 @@ impl Telegram {
         self.read_message(&message)
     }
 
+    /// Asks the server for the newest message, which makes TDLib catch up with the chat.
+    /// Groups and channels are not part of what it synchronises at the start.
+    fn synchronize(&mut self, chat: i64) -> Result<()> {
+        self.client
+            .call(json!({
+                "@type": "searchChatMessages", "chat_id": chat, "query": "",
+                "from_message_id": 0, "offset": 0, "limit": 1,
+            }))
+            .map(|_| ())
+    }
+
+    /// The chat as it is on the server now.
+    pub fn current_chat(&mut self, id: i64) -> Result<Chat> {
+        self.chat(id)?;
+        self.synchronize(id)?;
+        self.chat(id)
+    }
+
+    /// Deletes messages that never reached the server. TDLib would send them by itself
+    /// later, long after the person approved them.
+    pub fn withdraw_unsent(&mut self, chat: i64) {
+        let unsent = self.client.call(json!({
+            "@type": "getChatHistory", "chat_id": chat, "from_message_id": 0,
+            "offset": 0, "limit": 20, "only_local": true,
+        }));
+        let ids: Vec<Value> = unsent
+            .iter()
+            .flat_map(|page| page["messages"].as_array().into_iter().flatten())
+            .filter(|m| !m["sending_state"].is_null())
+            .map(|m| m["id"].clone())
+            .collect();
+        if !ids.is_empty() {
+            let _ = self.client.call(json!({
+                "@type": "deleteMessages", "chat_id": chat, "message_ids": ids, "revoke": true,
+            }));
+        }
+    }
+
     /// Sends a text and waits until the server has accepted it. Returns its id.
     pub fn send(&mut self, chat: i64, text: &str, reply_to: Option<i64>) -> Result<i64> {
+        let _deferred = Deferred::start();
+        let result = self.try_send(chat, text, reply_to);
+        if result.is_err() {
+            self.withdraw_unsent(chat);
+        }
+        result
+    }
+
+    fn try_send(&mut self, chat: i64, text: &str, reply_to: Option<i64>) -> Result<i64> {
         let mut request = json!({
             "@type": "sendMessage", "chat_id": chat,
             "input_message_content": {
@@ -179,39 +227,25 @@ impl Telegram {
         if let Some(id) = reply_to {
             request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": id});
         }
-        let unknown = |why: &str| {
+        let unknown = || {
             Error::new(
                 Kind::DeliveryUnknown,
-                format!(
-                    "{why}. The message may still arrive: check the chat before sending it again"
-                ),
+                "Telegram did not confirm the message, so it was withdrawn. It may still have \
+                 arrived: check the chat before sending it again",
             )
         };
         let message = self.client.call(request).map_err(|e| match e.code {
             Some(_) => e, // TDLib refused the request, so nothing was sent
-            None => unknown(&e.message),
+            None => unknown(),
         })?;
-        let id = message["id"].as_i64().ok_or_else(|| unknown("Telegram gave no message id"))?;
+        let id = message["id"].as_i64().ok_or_else(unknown)?;
         if message["sending_state"].is_null() {
             return Ok(id);
         }
-        let Some(update) = self.client.delivery(chat, id, DELIVERY_TIMEOUT) else {
-            // Otherwise TDLib would try again at the next start, long after the approval.
-            let _ = self.client.call(json!({
-                "@type": "deleteMessages", "chat_id": chat, "message_ids": [id], "revoke": true,
-            }));
-            return Err(unknown(
-                "Telegram did not confirm the message in time, so it was withdrawn",
-            ));
-        };
+        let update = self.client.delivery(chat, id, DELIVERY_TIMEOUT).ok_or_else(unknown)?;
         if kind(&update) == "updateMessageSendSucceeded" {
-            return update["message"]["id"].as_i64().ok_or_else(|| unknown("no message id"));
+            return update["message"]["id"].as_i64().ok_or_else(unknown);
         }
-        // Remove the unsent copy that TDLib keeps in the chat.
-        let _ = self.client.call(json!({
-            "@type": "deleteMessages", "chat_id": chat,
-            "message_ids": [update["message"]["id"]], "revoke": false,
-        }));
         Err(Error::telegram(
             update["error"]["code"].as_i64().unwrap_or_default(),
             update["error"]["message"].as_str().unwrap_or("the message was not sent"),

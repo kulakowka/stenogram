@@ -80,6 +80,27 @@ impl Lang {
         }
     }
 
+    /// Not a question: tells the person why a name could not be used. The program that
+    /// ran the command learns nothing from it.
+    pub fn unclear_name(self, name: &str, found: &[String]) -> Question {
+        let details = if found.is_empty() {
+            self.pick("No chat has this name.", "Чата с таким названием нет.").to_owned()
+        } else {
+            let mut list = found.iter().take(12).cloned().collect::<Vec<_>>().join("\n");
+            if found.len() > 12 {
+                list += "\n…";
+            }
+            let hint = self.pick("Several chats fit. Use the id:", "Подходит несколько. Укажи id:");
+            format!("{hint}\n\n{list}")
+        };
+        Question {
+            title: format!("{} {}", self.pick("Which chat is this?", "Какой это чат?"), line(name)),
+            details,
+            yes: self.pick("Close", "Закрыть"),
+            no: "OK",
+        }
+    }
+
     pub fn list_all(self) -> Question {
         Question {
             title: self.pick("Show the names of all your chats?", "Показать названия всех твоих чатов?").into(),
