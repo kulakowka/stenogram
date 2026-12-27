@@ -1,0 +1,29 @@
+on: { push: { branches: [window-check] } }
+permissions: { contents: read }
+jobs:
+  look:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: cargo build --no-default-features --example window
+      - run: |
+          mkdir shots
+          for m in short lines long; do
+            target/debug/examples/window $m & sleep 4; screencapture -x shots/$m.png || true; wait
+          done
+          ls -la shots
+      - run: |
+          cp target/debug/examples/window ./w
+          ./w keychain-save; ./w keychain-load
+          security find-generic-password -s window-check | head -30
+          echo "--- delete by another program"
+          perl -e 'alarm 10; exec @ARGV' security delete-generic-password -s window-check; echo "exit $?"
+          ./w keychain-load
+          ./w keychain-save
+          echo "--- same program, other code hash (an update)"
+          touch src/lib.rs; codesign --force --sign - --options runtime --identifier stenogram -o runtime ./w
+          (./w keychain-load & sleep 5; screencapture -x shots/keychain.png; kill %1) || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with: { name: shots, path: shots }
