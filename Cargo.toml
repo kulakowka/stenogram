@@ -1,6 +1,6 @@
 [package]
 name = "stenogram"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Command-line access to your own Telegram account for Claude Code, with your approval for every message"
