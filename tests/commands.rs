@@ -551,6 +551,43 @@ fn a_public_chat_outside_the_list_is_found_by_its_username() {
 }
 
 #[test]
+fn a_chat_opened_by_its_username_answers_to_it_in_every_command() {
+    let mut world = World::ready();
+    world.run(&["allow", "@bank"]).unwrap();
+    // Opened again by name, it keeps the username.
+    world.run(&["allow", "Банк", "--send"]).unwrap();
+    assert!(world.run(&["read", "@bank"]).unwrap().contains("Код для билеты"));
+    assert!(world.run(&["read", "@BANK"]).unwrap().contains("Код для билеты"));
+    let found = world.run(&["search", "билеты", "--chat", "@bank"]).unwrap();
+    assert!(found.contains("Код для билеты") && !found.contains("Купи"));
+    world.run(&["send", "@bank", "hi"]).unwrap();
+    assert_eq!(world.requested("sendMessage")[0]["chat_id"], BANK);
+    world.run(&["deny", "@bank"]).unwrap();
+    assert_eq!(kind_of(world.run(&["read", "@bank"])), Kind::Denied);
+}
+
+#[test]
+fn the_username_of_a_closed_chat_reveals_nothing() {
+    let mut world = World::ready();
+    for args in [&["read"][..], &["search", "билеты", "--chat"], &["send"]] {
+        let mut ask = |name: &str| {
+            let mut args = args.to_vec();
+            args.push(name);
+            if args[0] == "send" {
+                args.push("hi");
+            }
+            let error = world.run(&args).unwrap_err();
+            (error.kind, error.message.replace(name, "<name>"))
+        };
+        // "@bank" exists, "@nobody" does not.
+        let closed = ask("@bank");
+        assert_eq!(closed.0, Kind::Denied);
+        assert_eq!(closed, ask("@nobody"));
+    }
+    assert!(world.requested("searchPublicChat").is_empty());
+}
+
+#[test]
 fn closing_a_chat_needs_no_approval_and_works_at_once() {
     let mut world = World::ready();
     world.person.says_yes.set(false);
