@@ -21,7 +21,8 @@ For Claude:
   stenogram search <words> [--chat <chat>] [--last N]
   stenogram send <chat> <text> [--reply-to ID]
 
-<chat> is an exact name, part of a name, or an id. `send` takes no partial names.
+<chat> is an exact name, part of a name, an id, or the @username the chat was allowed by.
+`send` takes no partial names.
 Add --json to status, chats, read, search or send for machine-readable output.
 Use -- before a text that starts with a dash.
 

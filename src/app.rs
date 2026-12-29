@@ -232,12 +232,14 @@ impl App<'_> {
 
         let question = self.lang.allow(&describe(&chat), send);
         self.approve(&question)?;
+        // Opening the chat again by its name, say to add `--send`, keeps the username.
+        let known = vault.chats.iter().find(|c| c.id == chat.id).and_then(|c| c.username.clone());
         vault.chats.retain(|c| c.id != chat.id);
         vault.chats.push(AllowedChat {
             id: chat.id,
             title: line(&chat.title),
             send,
-            username: name.trim().strip_prefix('@').map(str::to_owned),
+            username: name.trim().strip_prefix('@').map(str::to_owned).or(known),
         });
         vault.save(self.store)?;
         let rights = if send { "read and send" } else { "read" };
@@ -555,7 +557,9 @@ fn same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// Finds an allowed chat by id, by exact name or, if `partial`, by part of a name.
+/// Finds an allowed chat by id, by the @username it was opened with, by exact name or, if
+/// `partial`, by part of a name. Looks only at the allow list and never asks Telegram, so
+/// the answer says nothing about a closed chat.
 fn pick_allowed<'v>(vault: &'v Vault, name: &str, partial: bool) -> Result<&'v AllowedChat> {
     let name = line(name);
     if let Ok(id) = name.parse::<i64>()
@@ -563,7 +567,16 @@ fn pick_allowed<'v>(vault: &'v Vault, name: &str, partial: bool) -> Result<&'v A
     {
         return Ok(chat);
     }
-    let mut found: Vec<_> = vault.chats.iter().filter(|c| same(&c.title, &name)).collect();
+    let mut found: Vec<_> = match name.strip_prefix('@') {
+        Some(username) => {
+            let is_it = |c: &&AllowedChat| c.username.as_deref().is_some_and(|u| same(u, username));
+            vault.chats.iter().filter(is_it).collect()
+        }
+        None => Vec::new(),
+    };
+    if found.is_empty() {
+        found = vault.chats.iter().filter(|c| same(&c.title, &name)).collect();
+    }
     if found.is_empty() && partial && !name.is_empty() {
         let part = name.to_lowercase();
         found = vault.chats.iter().filter(|c| c.title.to_lowercase().contains(&part)).collect();
